@@ -1,0 +1,13 @@
+{
+  "name": "25d-story-engine",
+  "version": "1.4.0",
+  "private": true,
+  "scripts": {
+    "build-voice": "python3 tts_builder.py",
+    "render": "node render.js"
+  },
+  "dependencies": {
+    "puppeteer": "^23.6.0",
+    "three": "^0.169.0"
+  }
+}
