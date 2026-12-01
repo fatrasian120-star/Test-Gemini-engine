@@ -1,0 +1,642 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <link rel="icon" href="data:," />
+  <title>2.5D Story Engine (3D)</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body { background: #111; overflow: hidden; font-family: 'Arial Rounded MT Bold', 'Trebuchet MS', sans-serif; }
+    #stage { position: relative; width: 100vw; height: 100vh; display: flex; align-items: center; justify-content: center; }
+    canvas { display: block; }
+    #hud {
+      position: fixed; top: 12px; left: 12px; z-index: 20;
+      background: rgba(0,0,0,0.65); color: #fff; padding: 8px 12px; border-radius: 8px;
+      font-size: 13px; display: flex; gap: 8px; align-items: center;
+    }
+    button { background: #2ecc71; border: none; color: #000; font-weight: bold; padding: 5px 10px; border-radius: 6px; cursor: pointer; }
+  </style>
+</head>
+<body>
+  <div id="hud">
+    <button id="togglePlay">Pause</button>
+    <span id="timeLabel">0.0s</span>
+  </div>
+  <div id="stage"></div>
+
+  <script type="importmap">
+    {
+      "imports": {
+        "three": "/three.module.js"
+      }
+    }
+  </script>
+
+  <script type="module">
+    try {
+      const THREE = await import('three');
+      const opts = window.__RENDER_OPTS__ || {};
+      const params = new URLSearchParams(location.search);
+      const isRenderMode = Boolean(opts.render) || params.get('render') === '1';
+      if (isRenderMode) document.getElementById('hud').style.display = 'none';
+
+      let story = window.__INJECTED_STORY__ || null;
+      if (!story) {
+        const storyRes = await fetch('/story.json');
+        if (!storyRes.ok) throw new Error('Gagal memuat /story.json: ' + storyRes.status);
+        story = await storyRes.json();
+      }
+
+      let voiceData = window.__INJECTED_VOICE__ || null;
+      if (!voiceData) {
+        try {
+          const vRes = await fetch('/voice_timeline.json');
+          if (vRes.ok) voiceData = await vRes.json();
+        } catch (_) {}
+      }
+
+      if (voiceData && Array.isArray(voiceData.scenes)) {
+        story.scenes.forEach(function (sc, i) {
+          if (voiceData.scenes[i]) {
+            sc.duration = voiceData.scenes[i].duration;
+            sc.speaker = voiceData.scenes[i].speaker;
+          }
+        });
+      }
+
+      const TARGET_W = parseInt(opts.w || params.get('w') || story.width || 1080, 10);
+      const TARGET_H = parseInt(opts.h || params.get('h') || story.height || 1920, 10);
+      const SCALE = parseFloat(opts.scale || params.get('scale') || (isRenderMode ? (story.renderScale || 0.8) : 0.6));
+
+      const renderer = new THREE.WebGLRenderer({
+        antialias: true,
+        powerPreference: 'high-performance',
+        preserveDrawingBuffer: true
+      });
+      renderer.setSize(Math.max(1, Math.round(TARGET_W * SCALE)), Math.max(1, Math.round(TARGET_H * SCALE)), false);
+      renderer.shadowMap.enabled = true;
+      renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+      renderer.toneMapping = THREE.ACESFilmicToneMapping;
+      renderer.toneMappingExposure = 1.08;
+
+      const outCanvas = document.createElement('canvas');
+      outCanvas.width = TARGET_W;
+      outCanvas.height = TARGET_H;
+      outCanvas.style.height = '100vh';
+      outCanvas.style.width = 'auto';
+      document.getElementById('stage').appendChild(outCanvas);
+      const outCtx = outCanvas.getContext('2d');
+
+      const scene = new THREE.Scene();
+      scene.background = new THREE.Color('#7ec0ee');
+      scene.fog = new THREE.FogExp2('#9ad0f5', 0.022);
+
+      const camera = new THREE.PerspectiveCamera(42, TARGET_W / TARGET_H, 0.1, 120);
+
+      const hemiLight = new THREE.HemisphereLight('#d9f1ff', '#4b6b32', 0.82);
+      scene.add(hemiLight);
+
+      const sun = new THREE.DirectionalLight('#fff5dc', 1.9);
+      sun.position.set(8, 14, 7);
+      sun.castShadow = true;
+      sun.shadow.mapSize.set(1024, 1024);
+      sun.shadow.camera.near = 1;
+      sun.shadow.camera.far = 35;
+      const d = 9;
+      sun.shadow.camera.left = -d; sun.shadow.camera.right = d;
+      sun.shadow.camera.top = d; sun.shadow.camera.bottom = -d;
+      sun.shadow.bias = -0.0005;
+      scene.add(sun);
+
+      const ground = new THREE.Mesh(
+        new THREE.PlaneGeometry(80, 80),
+        new THREE.MeshStandardMaterial({ color: '#4d7c2b', roughness: 0.92 })
+      );
+      ground.rotation.x = -Math.PI / 2;
+      ground.receiveShadow = true;
+      scene.add(ground);
+
+      const wetSoil = new THREE.Mesh(
+        new THREE.CylinderGeometry(0.95, 1.05, 0.04, 24),
+        new THREE.MeshStandardMaterial({ color: '#3b2616', roughness: 0.85 })
+      );
+      wetSoil.position.set(0.65, 0.02, 0.35);
+      wetSoil.receiveShadow = true;
+      scene.add(wetSoil);
+
+      const hillMat = new THREE.MeshStandardMaterial({ color: '#6b8e4e', roughness: 1.0 });
+      [[-12, -26, 9], [0, -30, 12], [14, -27, 10], [-22, -24, 8], [24, -25, 9]].forEach(function (arr) {
+        const hill = new THREE.Mesh(new THREE.SphereGeometry(arr[2], 20, 14), hillMat);
+        hill.scale.set(1.5, 0.7, 1.0);
+        hill.position.set(arr[0], -1.2, arr[1]);
+        scene.add(hill);
+      });
+
+      const grassCount = 1800;
+      const bladeGeo = new THREE.ConeGeometry(0.035, 0.28, 3);
+      bladeGeo.translate(0, 0.14, 0);
+      const bladeMat = new THREE.MeshStandardMaterial({ color: '#589432', roughness: 0.8 });
+      const grassMesh = new THREE.InstancedMesh(bladeGeo, bladeMat, grassCount);
+      const dummy = new THREE.Object3D();
+      let seed = 42;
+      const rand = () => (seed = (seed * 16807) % 2147483647) / 2147483647;
+      for (let i = 0; i < grassCount; i++) {
+        const gx = (rand() - 0.5) * 14;
+        const gz = (rand() - 0.5) * 14;
+        if (Math.hypot(gx - 0.65, gz - 0.35) < 0.8) { i--; continue; }
+        dummy.position.set(gx, 0, gz);
+        dummy.rotation.set((rand() - 0.5) * 0.25, rand() * Math.PI, (rand() - 0.5) * 0.25);
+        const s = 0.7 + rand() * 0.8;
+        dummy.scale.set(s, s, s);
+        dummy.updateMatrix();
+        grassMesh.setMatrixAt(i, dummy.matrix);
+      }
+      scene.add(grassMesh);
+
+      const fenceGroup = new THREE.Group();
+      const woodMat = new THREE.MeshStandardMaterial({ color: '#b48a5a', roughness: 0.75 });
+      for (let z = -4.5; z <= 4.5; z += 0.26) {
+        const post = new THREE.Mesh(new THREE.CylinderGeometry(0.032, 0.036, 1.05, 8), woodMat);
+        post.position.set(0, 0.52, z);
+        post.castShadow = true;
+        post.receiveShadow = true;
+        fenceGroup.add(post);
+      }
+      [0.32, 0.82].forEach(function (y) {
+        const rail = new THREE.Mesh(new THREE.CylinderGeometry(0.028, 0.028, 9.2, 8), woodMat);
+        rail.rotation.x = Math.PI / 2;
+        rail.position.set(0, y, 0);
+        rail.castShadow = true;
+        fenceGroup.add(rail);
+      });
+      scene.add(fenceGroup);
+
+      function createHouse(x, z, wallColor, rotY) {
+        const g = new THREE.Group();
+        const wall = new THREE.Mesh(
+          new THREE.BoxGeometry(2.6, 2.0, 2.4),
+          new THREE.MeshStandardMaterial({ color: wallColor, roughness: 0.9 })
+        );
+        wall.position.y = 1.0;
+        wall.castShadow = true;
+        wall.receiveShadow = true;
+        g.add(wall);
+
+        const roof = new THREE.Mesh(
+          new THREE.ConeGeometry(2.1, 1.0, 4),
+          new THREE.MeshStandardMaterial({ color: '#7a3b2e', roughness: 0.8 })
+        );
+        roof.position.y = 2.5;
+        roof.rotation.y = Math.PI / 4;
+        roof.castShadow = true;
+        g.add(roof);
+
+        g.position.set(x, 0, z);
+        g.rotation.y = rotY;
+        scene.add(g);
+      }
+      createHouse(-3.8, -2.5, '#cbbba0', 0.15);
+      createHouse(4.0, -2.2, '#6f8f96', -0.2);
+
+      const well = new THREE.Group();
+      const stoneMat = new THREE.MeshStandardMaterial({ color: '#6b7278', roughness: 0.9 });
+      const ring = new THREE.Mesh(new THREE.CylinderGeometry(0.58, 0.62, 0.72, 20, 1, true), stoneMat);
+      ring.position.y = 0.36;
+      ring.castShadow = true;
+      well.add(ring);
+      const rim = new THREE.Mesh(new THREE.TorusGeometry(0.58, 0.06, 10, 24), stoneMat);
+      rim.rotation.x = Math.PI / 2;
+      rim.position.y = 0.72;
+      well.add(rim);
+      well.position.set(2.5, 0, -0.8);
+      scene.add(well);
+
+      const treeGroup = new THREE.Group();
+      treeGroup.position.set(-0.7, 0, -0.4);
+      treeGroup.rotation.z = -(story.treeLean || 0.22);
+
+      const barkMat = new THREE.MeshStandardMaterial({ color: '#3b281c', roughness: 0.95 });
+      const trunk = new THREE.Mesh(new THREE.CylinderGeometry(0.18, 0.28, 2.7, 10), barkMat);
+      trunk.position.y = 1.35;
+      trunk.castShadow = true;
+      treeGroup.add(trunk);
+
+      const branch = new THREE.Mesh(new THREE.CylinderGeometry(0.08, 0.14, 2.2, 8), barkMat);
+      branch.position.set(0.85, 2.55, 0.1);
+      branch.rotation.z = -1.15;
+      branch.castShadow = true;
+      treeGroup.add(branch);
+
+      const leafMat = new THREE.MeshStandardMaterial({ color: '#3b7324', roughness: 0.85 });
+      [[0, 3.2, 0, 1.35], [1.1, 3.0, 0.2, 1.05], [-0.7, 2.9, -0.2, 0.95], [1.7, 2.85, 0.1, 0.85]].forEach(function (arr) {
+        const crown = new THREE.Mesh(new THREE.IcosahedronGeometry(arr[3], 2), leafMat);
+        crown.position.set(arr[0], arr[1], arr[2]);
+        crown.castShadow = true;
+        treeGroup.add(crown);
+      });
+
+      const mangoMat = new THREE.MeshStandardMaterial({ color: '#d4b830', roughness: 0.45 });
+      for (let i = 0; i < (story.mangoesCount || 16); i++) {
+        const m = new THREE.Mesh(new THREE.SphereGeometry(0.09, 10, 10), mangoMat);
+        m.scale.set(0.85, 1.25, 0.85);
+        m.position.set(0.4 + rand() * 1.6, 2.35 + rand() * 0.65, (rand() - 0.5) * 1.1);
+        m.castShadow = true;
+        treeGroup.add(m);
+      }
+
+      const fallingMango = new THREE.Mesh(new THREE.SphereGeometry(0.11, 12, 12), mangoMat);
+      fallingMango.scale.set(0.85, 1.25, 0.85);
+      fallingMango.castShadow = true;
+      fallingMango.visible = false;
+      scene.add(fallingMango);
+
+      const bellPivot = new THREE.Group();
+      bellPivot.position.set(1.75, 2.75, 0.15);
+      const rope = new THREE.Mesh(new THREE.CylinderGeometry(0.01, 0.01, 0.55, 6), new THREE.MeshBasicMaterial({ color: '#7a2020' }));
+      rope.position.y = -0.27;
+      bellPivot.add(rope);
+      const bell = new THREE.Mesh(
+        new THREE.ConeGeometry(0.11, 0.18, 14),
+        new THREE.MeshStandardMaterial({ color: '#c89d3c', metalness: 0.6, roughness: 0.3 })
+      );
+      bell.position.y = -0.58;
+      bellPivot.add(bell);
+      treeGroup.add(bellPivot);
+      scene.add(treeGroup);
+
+      function createCharacterSprite(cfg) {
+        const c = document.createElement('canvas');
+        c.width = 512;
+        c.height = 640;
+        const ctx = c.getContext('2d');
+        const tex = new THREE.CanvasTexture(c);
+        tex.colorSpace = THREE.SRGBColorSpace;
+        const mat = new THREE.MeshBasicMaterial({ map: tex, transparent: true, side: THREE.DoubleSide, alphaTest: 0.05 });
+        const mesh = new THREE.Mesh(new THREE.PlaneGeometry(1.15, 1.44), mat);
+        mesh.position.set(cfg.x, 0.72, cfg.z);
+        scene.add(mesh);
+
+        function draw(state, localT) {
+          ctx.clearRect(0, 0, c.width, c.height);
+          ctx.save();
+          ctx.translate(256, 330);
+          if ((state.facing || 1) < 0) ctx.scale(-1, 1);
+
+          const bob = Math.sin(localT * 6) * 4;
+          const step = state.action === 'walk' ? Math.sin(localT * 12) * 18 : 0;
+          ctx.lineCap = 'round';
+          ctx.lineJoin = 'round';
+
+          ctx.strokeStyle = '#141414';
+          ctx.lineWidth = 11;
+          ctx.beginPath();
+          ctx.moveTo(-28, 120); ctx.lineTo(-32 + step, 235);
+          ctx.moveTo(28, 120); ctx.lineTo(32 - step, 235);
+          ctx.stroke();
+
+          ctx.fillStyle = cfg.shirtColor || '#3f533c';
+          ctx.strokeStyle = '#111';
+          ctx.lineWidth = 12;
+          ctx.beginPath();
+          ctx.roundRect(-62, -25 + bob, 124, 165, 58);
+          ctx.fill();
+          ctx.stroke();
+
+          ctx.fillStyle = '#e8e8e8';
+          [25, 62, 99].forEach(function (by) {
+            ctx.beginPath();
+            ctx.arc(14, by + bob, 5, 0, Math.PI * 2);
+            ctx.fill();
+          });
+
+          if (cfg.scarfColor) {
+            ctx.fillStyle = cfg.scarfColor;
+            ctx.beginPath();
+            ctx.ellipse(0, -24 + bob, 66, 24, 0, 0, Math.PI * 2);
+            ctx.fill();
+            ctx.stroke();
+          }
+
+          ctx.fillStyle = '#f3dcc4';
+          ctx.beginPath();
+          ctx.arc(0, -110 + bob, 78, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.stroke();
+
+          if (cfg.hatType === 'cap') {
+            ctx.fillStyle = cfg.hatColor || '#2d3b2b';
+            ctx.beginPath();
+            ctx.arc(0, -118 + bob, 79, Math.PI, 0);
+            ctx.fill();
+            ctx.stroke();
+            ctx.beginPath();
+            ctx.ellipse(32, -118 + bob, 68, 13, -0.05, 0, Math.PI * 2);
+            ctx.fill();
+            ctx.stroke();
+          } else {
+            ctx.fillStyle = '#b9bec4';
+            ctx.beginPath();
+            ctx.arc(0, -118 + bob, 79, Math.PI, 0);
+            ctx.fill();
+            ctx.stroke();
+          }
+
+          const expr = state.expr || 'smile';
+          ctx.strokeStyle = '#111';
+          ctx.fillStyle = '#111';
+          ctx.lineWidth = 7;
+
+          if (expr === 'happy') {
+            ctx.beginPath();
+            ctx.arc(-22, -104 + bob, 11, Math.PI, 0);
+            ctx.arc(28, -104 + bob, 11, Math.PI, 0);
+            ctx.stroke();
+          } else if (expr === 'suspicious') {
+            ctx.beginPath();
+            ctx.moveTo(-36, -122 + bob); ctx.lineTo(-10, -113 + bob);
+            ctx.moveTo(42, -122 + bob); ctx.lineTo(16, -113 + bob);
+            ctx.stroke();
+            ctx.beginPath();
+            ctx.arc(-22, -102 + bob, 6, 0, Math.PI * 2);
+            ctx.arc(28, -102 + bob, 6, 0, Math.PI * 2);
+            ctx.fill();
+          } else if (expr === 'shock') {
+            ctx.fillStyle = '#fff';
+            ctx.beginPath();
+            ctx.arc(-22, -102 + bob, 14, 0, Math.PI * 2);
+            ctx.arc(28, -102 + bob, 14, 0, Math.PI * 2);
+            ctx.fill(); ctx.stroke();
+            ctx.fillStyle = '#111';
+            ctx.beginPath();
+            ctx.arc(-22, -102 + bob, 5, 0, Math.PI * 2);
+            ctx.arc(28, -102 + bob, 5, 0, Math.PI * 2);
+            ctx.fill();
+          } else {
+            ctx.beginPath();
+            ctx.arc(-22, -104 + bob, 6, 0, Math.PI * 2);
+            ctx.arc(28, -104 + bob, 6, 0, Math.PI * 2);
+            ctx.fill();
+          }
+
+          const mouthOpen = state.mouthOpen || 0;
+          ctx.beginPath();
+          if (mouthOpen > 0.12) {
+            ctx.fillStyle = '#5c1919';
+            ctx.ellipse(4, -72 + bob, 11 + mouthOpen * 5, 4 + mouthOpen * 14, 0, 0, Math.PI * 2);
+            ctx.fill();
+            ctx.stroke();
+          } else if (expr === 'smile' || expr === 'happy') {
+            ctx.arc(4, -76 + bob, 16, 0.15 * Math.PI, 0.85 * Math.PI);
+            ctx.stroke();
+          } else if (expr === 'suspicious' || expr === 'sweat') {
+            ctx.moveTo(-14, -70 + bob);
+            ctx.quadraticCurveTo(-5, -78 + bob, 4, -70 + bob);
+            ctx.quadraticCurveTo(13, -62 + bob, 22, -70 + bob);
+            ctx.stroke();
+          } else {
+            ctx.ellipse(4, -70 + bob, 10, 14, 0, 0, Math.PI * 2);
+            ctx.stroke();
+          }
+
+          if (expr === 'sweat') {
+            ctx.fillStyle = '#6ec6ff';
+            ctx.lineWidth = 5;
+            ctx.beginPath();
+            ctx.arc(54, -135 + bob, 9, 0, Math.PI);
+            ctx.lineTo(54, -155 + bob);
+            ctx.closePath();
+            ctx.fill(); ctx.stroke();
+          }
+
+          ctx.strokeStyle = '#111';
+          ctx.lineWidth = 10;
+          if (state.action === 'water') {
+            const tilt = Math.sin(localT * 5) * 0.08;
+            ctx.beginPath();
+            ctx.moveTo(45, 15 + bob); ctx.lineTo(105, 35 + bob);
+            ctx.stroke();
+
+            ctx.save();
+            ctx.translate(128, 42 + bob);
+            ctx.rotate(0.65 + tilt);
+            ctx.fillStyle = state.bucket || '#1b6ca8';
+            ctx.lineWidth = 8;
+            ctx.beginPath();
+            ctx.moveTo(-26, -24); ctx.lineTo(26, -24); ctx.lineTo(20, 26); ctx.lineTo(-20, 26);
+            ctx.closePath();
+            ctx.fill(); ctx.stroke();
+            ctx.restore();
+
+            ctx.strokeStyle = '#8ad4ff';
+            ctx.lineWidth = 12;
+            ctx.beginPath();
+            ctx.moveTo(148, 52 + bob);
+            ctx.quadraticCurveTo(175, 110 + bob, 165, 220);
+            ctx.stroke();
+          } else {
+            ctx.beginPath();
+            ctx.moveTo(-55, 15 + bob); ctx.lineTo(-78, 85 + bob - step * 0.5);
+            ctx.moveTo(55, 15 + bob); ctx.lineTo(78, 85 + bob + step * 0.5);
+            ctx.stroke();
+          }
+
+          ctx.restore();
+          tex.needsUpdate = true;
+        }
+
+        return { mesh, draw };
+      }
+
+      const chars = {};
+      for (const [id, cfg] of Object.entries(story.characters || {})) {
+        chars[id] = createCharacterSprite(cfg);
+      }
+
+      const totalDuration = Math.max(1, story.scenes.reduce(function (s, sc) {
+        return s + (sc.duration || 3.0);
+      }, 0));
+
+      function wrapText(ctx, text, maxWidth) {
+        const words = text.split(' ');
+        const lines = [];
+        let line = '';
+        for (let i = 0; i < words.length; i++) {
+          const w = words[i];
+          const test = line ? line + ' ' + w : w;
+          if (ctx.measureText(test).width > maxWidth && line) {
+            lines.push(line);
+            line = w;
+          } else {
+            line = test;
+          }
+        }
+        if (line) lines.push(line);
+        return lines;
+      }
+
+      function drawSubtitleAndBadges(sc, localT) {
+        outCtx.drawImage(renderer.domElement, 0, 0, TARGET_W, TARGET_H);
+
+        if (sc.sfxText) {
+          outCtx.save();
+          outCtx.font = '900 ' + Math.round(TARGET_W * 0.068) + 'px sans-serif';
+          outCtx.textAlign = 'center';
+          outCtx.lineWidth = 12;
+          outCtx.strokeStyle = '#111';
+          outCtx.fillStyle = '#fff';
+          const bounce = Math.sin(Math.min(localT * 8, Math.PI)) * -18;
+          outCtx.strokeText(sc.sfxText, TARGET_W * 0.56, TARGET_H * 0.34 + bounce);
+          outCtx.fillText(sc.sfxText, TARGET_W * 0.56, TARGET_H * 0.34 + bounce);
+          outCtx.restore();
+        }
+
+        if (sc.badge) {
+          outCtx.save();
+          outCtx.font = '900 ' + Math.round(TARGET_W * 0.11) + 'px sans-serif';
+          outCtx.textAlign = 'center';
+          outCtx.lineWidth = 14;
+          outCtx.strokeStyle = '#111';
+          outCtx.fillStyle = '#ffcf33';
+          outCtx.strokeText(sc.badge.type, TARGET_W * 0.68, TARGET_H * 0.31);
+          outCtx.fillText(sc.badge.type, TARGET_W * 0.68, TARGET_H * 0.31);
+          outCtx.restore();
+        }
+
+        if (sc.subtitle) {
+          outCtx.save();
+          const fontSize = Math.round(TARGET_W * 0.052);
+          outCtx.font = '900 ' + fontSize + 'px sans-serif';
+          outCtx.textBaseline = 'middle';
+          const lines = wrapText(outCtx, sc.subtitle, TARGET_W * 0.86);
+          const lineHeight = fontSize * 1.25;
+          const startY = TARGET_H * 0.56 - ((lines.length - 1) * lineHeight) / 2;
+          const hl = sc.highlight || '';
+
+          lines.forEach(function (line, idxLine) {
+            const y = startY + idxLine * lineHeight;
+            const totalW = outCtx.measureText(line).width;
+            let curX = (TARGET_W - totalW) / 2;
+            const hlIdx = hl ? line.indexOf(hl) : -1;
+
+            const drawSegment = function (str, color) {
+              if (!str) return;
+              outCtx.lineWidth = Math.round(fontSize * 0.24);
+              outCtx.strokeStyle = '#000';
+              outCtx.fillStyle = color;
+              outCtx.strokeText(str, curX, y);
+              outCtx.fillText(str, curX, y);
+              curX += outCtx.measureText(str).width;
+            };
+
+            if (hlIdx >= 0) {
+              drawSegment(line.slice(0, hlIdx), '#ffffff');
+              drawSegment(hl, '#ffd426');
+              drawSegment(line.slice(hlIdx + hl.length), '#ffffff');
+            } else {
+              drawSegment(line, '#ffffff');
+            }
+          });
+          outCtx.restore();
+        }
+      }
+
+      function renderAtTime(t) {
+        const clamped = ((t % totalDuration) + totalDuration) % totalDuration;
+        let acc = 0;
+        let activeScene = story.scenes[0];
+        let localT = 0;
+
+        for (let i = 0; i < story.scenes.length; i++) {
+          const sc = story.scenes[i];
+          const dur = sc.duration || 3.0;
+          if (clamped >= acc && clamped < acc + dur) {
+            activeScene = sc;
+            localT = clamped - acc;
+            break;
+          }
+          acc += dur;
+        }
+
+        const dur = activeScene.duration || 3.0;
+        const p = Math.min(1, localT / dur);
+        const ease = p * p * (3 - 2 * p);
+
+        camera.position.set(
+          activeScene.camFrom[0] + (activeScene.camTo[0] - activeScene.camFrom[0]) * ease,
+          activeScene.camFrom[1] + (activeScene.camTo[1] - activeScene.camFrom[1]) * ease,
+          activeScene.camFrom[2] + (activeScene.camTo[2] - activeScene.camFrom[2]) * ease
+        );
+        camera.lookAt(activeScene.lookAt[0], activeScene.lookAt[1], activeScene.lookAt[2]);
+
+        if (story.bellSwing) {
+          bellPivot.rotation.z = Math.sin(clamped * 7) * 0.22;
+        }
+
+        if (activeScene.dropMango) {
+          fallingMango.visible = true;
+          const dropP = Math.min(1, localT / 0.9);
+          const bounce = Math.abs(Math.sin(dropP * Math.PI * 2.5)) * (1 - dropP) * 0.25;
+          fallingMango.position.set(
+            1.15 + dropP * 0.35,
+            2.25 * (1 - dropP * dropP) + 0.11 + bounce,
+            0.35
+          );
+        } else {
+          fallingMango.visible = false;
+        }
+
+        const frameIdx = Math.floor(clamped * (story.fps || 30));
+        const amp = (voiceData && voiceData.mouthEnvelope && voiceData.mouthEnvelope[frameIdx]) || 0;
+
+        for (const [id, charObj] of Object.entries(chars)) {
+          const st = Object.assign({}, activeScene[id] || {});
+          st.mouthOpen = (activeScene.speaker === id) ? amp : 0;
+          if (st.x !== undefined) charObj.mesh.position.x = st.x;
+          if (st.z !== undefined) charObj.mesh.position.z = st.z;
+          const dx = camera.position.x - charObj.mesh.position.x;
+          const dz = camera.position.z - charObj.mesh.position.z;
+          charObj.mesh.rotation.set(0, Math.atan2(dx, dz), 0);
+          charObj.draw(st, localT);
+        }
+
+        renderer.render(scene, camera);
+        drawSubtitleAndBadges(activeScene, localT);
+      }
+
+      window.__TOTAL_DURATION__ = totalDuration;
+      window.__FPS__ = story.fps || 30;
+      window.__RENDER_FRAME__ = function (t) {
+        renderAtTime(t);
+        return outCanvas.toDataURL('image/jpeg', 0.92);
+      };
+
+      if (!isRenderMode) {
+        let playing = true;
+        let simTime = 0;
+        let last = performance.now();
+        document.getElementById('togglePlay').onclick = function (e) {
+          playing = !playing;
+          e.target.textContent = playing ? 'Pause' : 'Play';
+          last = performance.now();
+        };
+        function loop(now) {
+          if (playing) {
+            simTime = (simTime + (now - last) / 1000) % totalDuration;
+            document.getElementById('timeLabel').textContent = simTime.toFixed(1) + 's / ' + totalDuration.toFixed(1) + 's';
+            renderAtTime(simTime);
+          }
+          last = now;
+          requestAnimationFrame(loop);
+        }
+        requestAnimationFrame(loop);
+      } else {
+        renderAtTime(0);
+      }
+    } catch (err) {
+      window.__RENDER_ERROR__ = err && err.stack ? err.stack : String(err);
+      console.error(window.__RENDER_ERROR__);
+    }
+  </script>
+</body>
+</html>
